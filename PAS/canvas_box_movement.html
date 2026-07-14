@@ -1,0 +1,560 @@
+<h2 class="sr-only">A canvas demo: move a box with WASD/arrows, sprint with Shift, toggle a flashlight with F, and drop smoke with Q — while a probability-of-area (POA) search model tracks the belief about where you are, purely from the evidence you leave behind.</h2>
+<style>
+  /* Strip default browser margins and stop scrollbars from appearing —
+     without this, body's default 8px margin and normal document flow
+     would leave slivers of page around the canvas and let it overflow. */
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--surface-1); }
+  #c { display: block; } /* canvases are inline by default, which leaves a few px of descender gap below them */
+</style>
+<canvas id="c" style="position:fixed;inset:0;width:100vw;height:100vh;background:var(--surface-1);"></canvas>
+<p style="position:fixed;top:10px;left:10px;font-size:13px;line-height:1.5;color:var(--text-secondary);background:rgba(255,255,255,0.6);padding:4px 8px;border-radius:4px;">
+  WASD/Arrows: move (noise) &middot; Shift: sprint (louder noise) &middot; F: toggle flashlight (light) &middot; Q: drop smoke (lingers)<br>
+  Red triangles are troops sweeping the area based on the heatmap. Click the canvas first so it captures input.
+</p>
+<script>
+// =========================================================================
+// 1. SETUP — grab the canvas, get its 2D drawing context, and make the
+//    canvas focusable so it can receive keyboard events (canvases don't
+//    accept keyboard focus by default the way <input> elements do).
+// =========================================================================
+const canvas = document.getElementById('c');           // the <canvas> DOM element
+const ctx = canvas.getContext('2d');                   // the 2D rendering API (fillRect, drawImage, etc.)
+canvas.tabIndex = 0;                                    // tabIndex >= 0 makes an otherwise non-focusable element focusable
+canvas.style.outline = 'none';                          // hide the default focus ring so it doesn't look "selected"
+canvas.addEventListener('click', () => canvas.focus()); // clicking the canvas gives it keyboard focus (browser requirement)
+
+// The CSS above (width:100vw/height:100vh) only stretches the canvas'S
+// DISPLAY SIZE — its internal drawing buffer (canvas.width/canvas.height,
+// in pixels) is a completely separate thing and defaults to 300x150 if
+// never set. Leaving that mismatched would make everything drawn on it
+// blurry/stretched, so we explicitly set the drawing buffer to match the
+// viewport, both now and whenever the window is resized.
+const CELL = 40; // px per search-grid cell — also doubles as the decorative grid spacing
+
+// --- Probability-of-Area (POA) search grid state -----------------------
+// `poa` holds one probability value per grid cell, and by construction the
+// values across the whole array always sum to 1 — "the target is SOMEWHERE
+// in this search area, we just don't know where." This is the actual data
+// structure real search-and-rescue planners use (a "POA map"). See section
+// 5 below for how it gets updated; `cols`/`rows` are set by initSearchGrid().
+// Declared here (not down in section 2, where it's conceptually grouped)
+// because resizeCanvas() below runs immediately and needs it to already
+// exist — a `let` declared later in the script is in the "temporal dead
+// zone" until its own line runs, so assigning to it earlier throws.
+let cols, rows, poa;
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  initSearchGrid(); // the POA grid's cell count depends on canvas size, so rebuild it to match
+}
+resizeCanvas();                                  // set the initial size before the first frame runs
+window.addEventListener('resize', resizeCanvas); // keep it in sync if the window/viewport changes
+
+
+// =========================================================================
+// 2. GAME STATE — plain data describing "what exists right now".
+//    Keeping state as data (not tied to rendering) is what lets update()
+//    and draw() stay cleanly separated.
+// =========================================================================
+// Spawn the box in the middle of whatever the viewport size turns out to be,
+// rather than a hardcoded coordinate that would only make sense at 640x380.
+const box = { x: canvas.width / 2 - 20, y: canvas.height / 2 - 20, w: 40, h: 40, speed: 220 };
+const keys = {};             // a live map of "key name" -> true/false (is it currently held)
+let flashlightOn = false;    // toggled by F — while true, emits continuous "light" evidence
+const smokeClouds = [];      // active smoke drops: { x, y, age, life } — each is its own evidence source
+let caughtTimer = 0;         // seconds left showing "CAUGHT!" after a troop finds the box
+
+// The troops: each just has a position and the index of the grid cell it's
+// currently heading toward (-1 = "needs a new target"). Spawned in the four
+// corners so they naturally spread out across the map from the start.
+const TROOP_COUNT = 3;
+const troops = Array.from({ length: TROOP_COUNT }, (_, i) => ({
+  x: 40 + (i * 97) % Math.max(1, canvas.width - 80),
+  y: 40,
+  targetIdx: -1,
+}));
+
+// (cols/rows/poa are declared up in section 1 — see the comment there for why)
+function initSearchGrid() {
+  cols = Math.max(1, Math.ceil(canvas.width / CELL));
+  rows = Math.max(1, Math.ceil(canvas.height / CELL));
+  // Uniform prior: with no evidence yet, every cell is equally likely, i.e.
+  // "could be anywhere" — the classic starting assumption in search theory
+  // before any clues or search effort have been applied.
+  poa = new Float64Array(cols * rows).fill(1 / (cols * rows));
+}
+
+
+// =========================================================================
+// 3. INPUT — event listeners just record what's happening; they do NOT
+//    move the box directly. The update() step later reads this `keys`
+//    map. This decoupling means input can arrive at any time (events are
+//    async) while game state only ever changes inside the loop.
+// =========================================================================
+canvas.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  keys[k] = true; // mark this key as "held down"
+
+  // Prevent the browser's default behavior (e.g. page scrolling) when
+  // using arrow keys, since we're using them for movement instead.
+  if (['arrowup','arrowdown','arrowleft','arrowright'].includes(k)) e.preventDefault();
+
+  // F and Q are "press once" actions, not "held" states, so we handle them
+  // here on the edge of keydown rather than by polling `keys` every frame.
+  // `e.repeat` is true for the auto-repeated keydown events the OS fires
+  // while a key is held — checking `!e.repeat` means one physical press
+  // toggles the flashlight once, instead of flickering every ~30ms.
+  if (k === 'f' && !e.repeat) flashlightOn = !flashlightOn;
+  if (k === 'q' && !e.repeat) spawnSmoke(box.x + box.w / 2, box.y + box.h / 2);
+});
+canvas.addEventListener('keyup', (e) => {
+  keys[e.key.toLowerCase()] = false; // mark this key as "released"
+});
+
+
+// =========================================================================
+// 4. UPDATE — PLAYER MOVEMENT. Advances the box's position by `dt` seconds.
+//    Nothing here touches the canvas/ctx — update() only ever changes data.
+//    This function is intentionally deterministic: same box + same keys +
+//    same dt always produces the same result. That's what makes a physics/
+//    movement step testable and predictable independent of frame rate.
+// =========================================================================
+function update(dt) {
+  // Build a direction vector from whichever movement keys are currently held.
+  // vx/vy each land in {-1, 0, 1} before normalization below.
+  let vx = 0, vy = 0;
+  if (keys['arrowleft']  || keys['a']) vx -= 1;
+  if (keys['arrowright'] || keys['d']) vx += 1;
+  if (keys['arrowup']    || keys['w']) vy -= 1;
+  if (keys['arrowdown']  || keys['s']) vy += 1;
+
+  // Normalize the direction vector so diagonal movement isn't faster.
+  // Without this, pressing e.g. up+right gives vx=1,vy=1 -> length sqrt(2)
+  // ≈ 1.41, so diagonal speed would be ~41% faster than moving straight.
+  // Math.hypot(vx, vy) computes that length; `|| 1` avoids a divide-by-zero
+  // when no keys are held (vx=vy=0, length=0).
+  const len = Math.hypot(vx, vy) || 1;
+
+  // Sprinting (Shift) moves faster AND — per the search model below —
+  // makes louder, farther-reaching noise. One key changes both physics and
+  // "detectability", which is exactly the tradeoff real stealth games model.
+  const sprinting = !!keys['shift'];
+  const speed = sprinting ? box.speed * 1.8 : box.speed;
+
+  // This is the core "physics" line of the whole demo:
+  //   new_position = old_position + direction * speed(px/sec) * dt(sec)
+  // Multiplying by dt (elapsed seconds since last frame) is what makes
+  // movement FRAME-RATE INDEPENDENT — on a 30fps machine dt is ~2x bigger
+  // per frame but there are half as many frames, so distance covered per
+  // real-world second stays the same (speed px/sec) regardless of fps.
+  box.x += (vx / len) * speed * dt;
+  box.y += (vy / len) * speed * dt;
+
+  // Clamp the box inside the canvas bounds so it can't be pushed off-screen.
+  // Math.min(...) caps the upper bound, Math.max(...) caps the lower bound.
+  box.x = Math.max(0, Math.min(canvas.width  - box.w, box.x));
+  box.y = Math.max(0, Math.min(canvas.height - box.h, box.y));
+
+  // Stash movement info for the search model and the debug readout to read;
+  // it has no effect on the movement simulation itself.
+  box._vx = vx; box._vy = vy; box._sprinting = sprinting;
+}
+
+
+// =========================================================================
+// 5. PROBABILITY-OF-AREA (POA) SEARCH MODEL — the actual search-theory
+//    algorithm. Real search-and-rescue planning represents "where's the
+//    target" as a probability distribution over a grid (a POA map), then
+//    updates it two ways:
+//      a) BAYESIAN UPDATE — new evidence (a clue, a sighting, a search of a
+//         cell) reweights belief: cells consistent with the evidence get
+//         more probable, others get relatively less, then the whole grid
+//         is renormalized so it still sums to 1.
+//      b) DECAY / DIFFUSION — with no fresh evidence, certainty erodes:
+//         belief spreads to neighboring cells (the target could have moved)
+//         and drifts back toward "could be anywhere" (the trail goes cold).
+//    Here, the "evidence" is whatever trace the player's actions leave —
+//    the box itself is never drawn onto the grid; the grid only ever sees
+//    noise/light/smoke, the same way a real searcher only has clues, not
+//    direct sight of the target.
+// =========================================================================
+
+// Each evidence *type* is a likelihood profile, not a hard-edged detector:
+//   sigma  — in pixels, how far the "obviousness" of this evidence reaches
+//            before fading out (bigger sigma = travels further, e.g. light).
+//   floor  — the likelihood assigned to cells FAR from the source (0..1).
+//            Lower floor = stronger evidence that more sharply rules out
+//            distant cells; higher floor = a faint clue that barely narrows
+//            things down. Never exactly 0, because real evidence is never
+//            perfectly conclusive — some non-zero chance remains everywhere.
+//   rate   — how fast this evidence type "convinces" the model per second;
+//            used as an exponent below so stronger/longer exposure compounds.
+const EVIDENCE = {
+  walkNoise:   { sigma: 55,  floor: 0.85, rate: 1.5 }, // footsteps: short-range, easily masked
+  sprintNoise: { sigma: 100, floor: 0.60, rate: 2.2 }, // sprinting: loud and far-carrying
+  light:       { sigma: 160, floor: 0.35, rate: 1.2 }, // flashlight: very visible at range
+  smoke:       { sigma: 85,  floor: 0.55, rate: 1.0 }, // lingers at a fixed point after being dropped
+};
+const DIFFUSION_RATE = 0.18; // how fast belief spreads to neighboring cells per second
+const DECAY_RATE     = 0.10; // how fast belief relaxes back toward "could be anywhere" per second
+
+// Fold one piece of evidence into the POA grid via Bayes' rule:
+//   posterior(cell) ∝ prior(cell) * likelihood(evidence | cell)
+// then renormalize so the grid still sums to 1 (a valid probability
+// distribution). Cells near (ex, ey) get boosted relative to far cells.
+function applyEvidence(ex, ey, cfg, dt) {
+  const twoSigma2 = 2 * cfg.sigma * cfg.sigma;
+  // Raising the per-cell likelihood to the power of (dt * rate) is what
+  // makes this update frame-rate independent: it's the discrete-time form
+  // of continuously multiplying by "likelihood per second" for `dt`
+  // seconds, so 60fps and 30fps converge to the same belief over the same
+  // real-world time, just in smaller/bigger steps (same idea as the dt
+  // multiplication in update(), applied to a multiplicative process).
+  const exponent = dt * cfg.rate;
+
+  let total = 0;
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const idx = gy * cols + gx;
+      const cx = (gx + 0.5) * CELL, cy = (gy + 0.5) * CELL; // this cell's center, in canvas pixels
+      const dx = cx - ex, dy = cy - ey;
+      const proximity = Math.exp(-(dx * dx + dy * dy) / twoSigma2); // 1 at the source, ->0 far away
+      const likelihood = cfg.floor + (1 - cfg.floor) * proximity;   // blended so it never hits exactly 0
+      poa[idx] *= Math.pow(likelihood, exponent);
+      total += poa[idx];
+    }
+  }
+  if (total > 0) for (let i = 0; i < poa.length; i++) poa[i] /= total; // renormalize back to sum=1
+}
+
+// Every frame, regardless of whether new evidence came in: spread belief to
+// neighboring cells (diffusion) and relax it toward the uniform baseline
+// (decay). This is what makes old evidence "go stale" — if you stop moving
+// and turn off the flashlight, the sharp spike of belief around you will
+// visibly flatten back out over the next several seconds.
+function diffuseAndDecay(dt) {
+  const diffuseAmt = 1 - Math.exp(-DIFFUSION_RATE * dt); // frame-rate-independent blend factor
+  const decayAmt   = 1 - Math.exp(-DECAY_RATE * dt);
+  const uniform = 1 / poa.length;
+  const next = new Float64Array(poa.length);
+
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const idx = gy * cols + gx;
+      // Average this cell with its up-to-4 orthogonal neighbors — a simple
+      // blur, which is exactly what spatial diffusion of belief looks like.
+      let sum = poa[idx], n = 1;
+      if (gx > 0)        { sum += poa[idx - 1];    n++; }
+      if (gx < cols - 1) { sum += poa[idx + 1];    n++; }
+      if (gy > 0)        { sum += poa[idx - cols]; n++; }
+      if (gy < rows - 1) { sum += poa[idx + cols]; n++; }
+      const blurred = sum / n;
+
+      const diffused = poa[idx] * (1 - diffuseAmt) + blurred * diffuseAmt;
+      next[idx] = diffused * (1 - decayAmt) + uniform * decayAmt;
+    }
+  }
+
+  let total = 0;
+  for (let i = 0; i < next.length; i++) total += next[i];
+  for (let i = 0; i < next.length; i++) poa[i] = next[i] / total; // renormalize (also fixes float drift)
+}
+
+function spawnSmoke(x, y) {
+  smokeClouds.push({ x, y, age: 0, life: 6 }); // lasts 6 seconds, then fully dissipates
+}
+
+// Runs once per frame after player movement: turns "what the player is
+// currently doing" into evidence events, then lets belief decay/diffuse.
+function updateSearchModel(dt) {
+  const moving = box._vx !== 0 || box._vy !== 0;
+  if (moving) {
+    const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
+    applyEvidence(cx, cy, box._sprinting ? EVIDENCE.sprintNoise : EVIDENCE.walkNoise, dt);
+  }
+  if (flashlightOn) {
+    applyEvidence(box.x + box.w / 2, box.y + box.h / 2, EVIDENCE.light, dt);
+  }
+  // Smoke clouds are independent evidence sources fixed at their drop
+  // point — unlike noise/light they keep "speaking" even after the player
+  // has run off elsewhere, and their strength fades as `age` approaches `life`.
+  for (let i = smokeClouds.length - 1; i >= 0; i--) {
+    const cloud = smokeClouds[i];
+    cloud.age += dt;
+    if (cloud.age >= cloud.life) { smokeClouds.splice(i, 1); continue; }
+    const fade = 1 - cloud.age / cloud.life; // 1 = fresh, ->0 = nearly gone
+    applyEvidence(cloud.x, cloud.y, { ...EVIDENCE.smoke, rate: EVIDENCE.smoke.rate * fade }, dt);
+  }
+
+  diffuseAndDecay(dt); // uncertainty grows back regardless of what happened above
+}
+
+
+// =========================================================================
+// 6. TROOPS — AI searchers that actually act on the POA grid from section 5.
+//    On arrival at their target cell, troops "sweep" it: check whether the
+//    player is actually within detection range (ground truth), and if not,
+//    apply the classic search-theory NEGATIVE update — searching a cell and
+//    finding nothing makes that cell less likely and, since the grid must
+//    still sum to 1, makes every other cell proportionally more likely.
+// =========================================================================
+const TROOP_SPEED = 130;         // px/sec — slower than the player's walk speed
+const TROOP_DETECT_RADIUS = 45;  // px — ground-truth "can this troop actually see the player" range
+const TROOP_POD = 0.85;          // probability of detection, used both for the catch roll and the belief update
+
+// Decide where every troop should go, all at once. Cells are claimed
+// strictly in order of HOTNESS — the single most-likely cell first, then
+// the next-most-likely, and so on — so troops always commit to real hot
+// zones instead of settling for a mediocre-but-nearby cell. Distance only
+// decides WHICH troop gets sent to a given cell: for each hot cell in turn,
+// whichever remaining troop can reach it fastest is the one assigned there.
+// That's the actual coordination fix — "closest troop wins a given cell" —
+// without changing WHAT gets prioritized (still pure probability order).
+function reassignAllTroops() {
+  const pool = troops.slice();     // troops still waiting for an assignment
+  const usedCells = new Set();     // cells already claimed by someone in this pass
+  for (const t of pool) t.targetIdx = -1;
+
+  while (pool.length > 0) {
+    // 1) Find the single hottest cell not already claimed this pass.
+    let hotCell = -1, hotVal = -1;
+    for (let i = 0; i < poa.length; i++) {
+      if (usedCells.has(i)) continue;
+      if (poa[i] > hotVal) { hotVal = poa[i]; hotCell = i; }
+    }
+    if (hotCell === -1) break; // no cells left (more troops than cells) — shouldn't happen in practice
+
+    // 2) Of the troops still waiting, send whichever is closest to THIS cell.
+    //    (All troops share one speed here, so distance alone ranks arrival
+    //    time; if troops ever get different speeds, divide by speed too.)
+    const cx = (hotCell % cols + 0.5) * CELL, cy = (Math.floor(hotCell / cols) + 0.5) * CELL;
+    let closestSlot = 0, closestDist = Infinity;
+    for (let ti = 0; ti < pool.length; ti++) {
+      const d = Math.hypot(pool[ti].x - cx, pool[ti].y - cy);
+      if (d < closestDist) { closestDist = d; closestSlot = ti; }
+    }
+
+    pool[closestSlot].targetIdx = hotCell;
+    usedCells.add(hotCell);
+    pool.splice(closestSlot, 1); // this troop is assigned — move on to the next-hottest cell
+  }
+}
+
+// A troop has just finished walking to its target cell — resolve the sweep.
+function sweepCell(troop) {
+  const px = box.x + box.w / 2, py = box.y + box.h / 2;
+  const reallyThere = Math.hypot(px - troop.x, py - troop.y) < TROOP_DETECT_RADIUS;
+
+  if (reallyThere && Math.random() < TROOP_POD) {
+    capturePlayer();
+    return;
+  }
+
+  // Not found here: the real search-and-rescue "negative update" (a form of
+  // Bayes' rule specialized for search theory). Before: this cell held
+  // probability `p`. After an unsuccessful search with detection chance
+  // TROOP_POD, it holds less, and the removed probability mass is
+  // redistributed across every other cell so the grid still sums to 1.
+  const idx = troop.targetIdx;
+  const p = poa[idx];
+  const denom = 1 - p * TROOP_POD; // p * TROOP_POD is "how much belief we just ruled out"
+  if (denom > 0) {
+    for (let i = 0; i < poa.length; i++) {
+      poa[i] = i === idx ? (p * (1 - TROOP_POD)) / denom : poa[i] / denom;
+    }
+  }
+}
+
+// Getting caught ends the round: relocate the box, wipe smoke, and reset
+// belief to uniform — once you're found, the "search" is over and a new
+// one starts from scratch, exactly like the very first frame of the demo.
+function capturePlayer() {
+  caughtTimer = 1.5;
+  box.x = Math.random() * (canvas.width - box.w);
+  box.y = Math.random() * (canvas.height - box.h);
+  smokeClouds.length = 0;
+  initSearchGrid();
+  for (const t of troops) t.targetIdx = -1; // clear targets — updateTroops() re-plans for everyone next frame
+}
+
+function updateTroops(dt) {
+  // Move every troop toward its currently-assigned cell (assignment logic
+  // lives in reassignAllTroops(), not here — this loop only ever walks).
+  for (const troop of troops) {
+    if (troop.targetIdx < 0 || troop.targetIdx >= poa.length) continue; // needs a target — handled below
+
+    const tx = (troop.targetIdx % cols + 0.5) * CELL;
+    const ty = (Math.floor(troop.targetIdx / cols) + 0.5) * CELL;
+    const dx = tx - troop.x, dy = ty - troop.y;
+    const dist = Math.hypot(dx, dy) || 1;
+
+    if (dist < CELL / 2) {
+      sweepCell(troop);
+      troop.targetIdx = -1; // arrived — needs a fresh target, resolved below
+    } else {
+      // Same frame-rate-independent movement as the player in update().
+      troop.x += (dx / dist) * TROOP_SPEED * dt;
+      troop.y += (dy / dist) * TROOP_SPEED * dt;
+    }
+  }
+
+  // Only re-plan when someone actually needs a new target (just arrived,
+  // or a grid resize invalidated their index) — not every frame. Doing a
+  // full re-plan for ALL troops (not just the ones that need one) is what
+  // lets a troop mid-walk get reassigned to a better-fitting cell if the
+  // situation changed, instead of the assignment being permanent from the
+  // moment it's made.
+  if (troops.some(t => t.targetIdx < 0 || t.targetIdx >= poa.length)) {
+    reassignAllTroops();
+  }
+}
+
+
+// =========================================================================
+// 7. DRAW — the render step. Reads game state and paints it; makes NO
+//    changes to game state. Rendering is a pure "given current state,
+//    what does the screen look like" function.
+// =========================================================================
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height); // wipe the previous frame — canvases don't auto-clear
+
+  // --- POA heatmap: the search model's belief, drawn as translucent tiles
+  // under everything else. Color intensity is normalized against the
+  // current MAX cell so the hottest cell is always vividly visible, even
+  // though raw probability values shrink as the grid gets bigger.
+  let maxP = 0, maxIdx = 0;
+  for (let i = 0; i < poa.length; i++) if (poa[i] > maxP) { maxP = poa[i]; maxIdx = i; }
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const idx = gy * cols + gx;
+      const t = maxP > 0 ? poa[idx] / maxP : 0; // 0..1, relative "hotness" of this cell
+      if (t < 0.02) continue; // skip near-zero cells — cheap and avoids visual noise
+      ctx.fillStyle = `rgba(255,70,0,${(t * 0.7).toFixed(3)})`;
+      ctx.fillRect(gx * CELL, gy * CELL, CELL, CELL);
+    }
+  }
+  // Outline the single most-likely cell — "if you had to guess one spot, it's this one."
+  ctx.strokeStyle = 'rgba(255,70,0,0.9)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect((maxIdx % cols) * CELL, Math.floor(maxIdx / cols) * CELL, CELL, CELL);
+
+  // Background grid (decorative, but sharing CELL size makes it line up
+  // exactly with the heatmap tiles above).
+  ctx.strokeStyle = 'rgba(128,128,128,0.15)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < canvas.width; x += CELL) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); ctx.stroke(); }
+  for (let y = 0; y < canvas.height; y += CELL) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); ctx.stroke(); }
+
+  // Smoke clouds: drawn as fading grey circles so you can see them linger.
+  for (const cloud of smokeClouds) {
+    const fade = 1 - cloud.age / cloud.life;
+    ctx.fillStyle = `rgba(120,120,120,${(fade * 0.35).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(cloud.x, cloud.y, 45, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Flashlight: a soft radial glow around the box while it's toggled on.
+  if (flashlightOn) {
+    const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
+    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, 160);
+    glow.addColorStop(0, 'rgba(255,235,150,0.35)');
+    glow.addColorStop(1, 'rgba(255,235,150,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  // Troops: red triangles, plus a thin dashed line to whatever cell they're
+  // currently walking toward — that line is what makes "they head for the
+  // highest-probability cell" visible instead of just asserted in a comment.
+  for (const t of troops) {
+    if (t.targetIdx >= 0) {
+      const tx = (t.targetIdx % cols + 0.5) * CELL, ty = (Math.floor(t.targetIdx / cols) + 0.5) * CELL;
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(208,52,44,0.5)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(t.x, t.y); ctx.lineTo(tx, ty); ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = '#D0342C';
+    ctx.beginPath();
+    ctx.moveTo(t.x, t.y - 10);
+    ctx.lineTo(t.x - 8, t.y + 8);
+    ctx.lineTo(t.x + 8, t.y + 8);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // The box itself: filled body + outline border.
+  ctx.fillStyle = '#378ADD';
+  ctx.fillRect(box.x, box.y, box.w, box.h);
+  ctx.strokeStyle = '#185FA5';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(box.x, box.y, box.w, box.h);
+
+  // Debug readout: position, active evidence types, and the model's
+  // current top guess (cell + confidence, i.e. its probability mass
+  // relative to a uniform grid — how much more likely than "anywhere else").
+  const active = [];
+  if (box._vx || box._vy) active.push(box._sprinting ? 'SPRINT NOISE' : 'walk noise');
+  if (flashlightOn) active.push('FLASHLIGHT');
+  if (smokeClouds.length) active.push(`SMOKE x${smokeClouds.length}`);
+
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.font = '12px monospace';
+  ctx.fillText(`x: ${box.x.toFixed(0)}  y: ${box.y.toFixed(0)}`, 10, canvas.height - 46);
+  ctx.fillText(`evidence: ${active.length ? active.join(', ') : 'none'}`, 10, canvas.height - 30);
+  ctx.fillText(`top POA cell: ${(maxP * poa.length).toFixed(2)}x uniform`, 10, canvas.height - 14);
+
+  // "CAUGHT!" banner — visible for caughtTimer seconds after capturePlayer() fires.
+  if (caughtTimer > 0) {
+    ctx.fillStyle = 'rgba(208,52,44,0.9)';
+    ctx.font = 'bold 32px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('CAUGHT!', canvas.width / 2, canvas.height / 2);
+    ctx.textAlign = 'left'; // restore default so later fillText calls aren't affected
+  }
+}
+
+
+// =========================================================================
+// 8. THE GAME LOOP — ties update(), updateSearchModel(), updateTroops(), and
+//    draw() together and keeps them running once per rendered frame,
+//    forever, via requestAnimationFrame (rAF). This is the classic "update,
+//    then render, then schedule the next frame" pattern used by nearly
+//    every real-time game/animation.
+// =========================================================================
+
+// `last` remembers the timestamp of the previous frame so we can compute
+// how much real time elapsed between frames (see `dt` below).
+let last = performance.now();
+
+// rAF calls loop(now) once per display refresh (~60 times/sec on most
+// monitors) and passes `now`, a high-resolution timestamp in milliseconds.
+function loop(now) {
+  // Elapsed time since the last frame, converted from ms to seconds.
+  // Clamped to a max of 0.05s (50ms = 20fps floor): if the tab was
+  // backgrounded, the debugger paused execution, or a frame hitches badly,
+  // dt could otherwise spike to seconds — which would make the box
+  // teleport a huge distance in one step (and equally distort the search
+  // model's Bayesian updates). Clamping caps how much "time" a single
+  // frame is allowed to simulate ("avoiding the spiral of death").
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now; // this frame's `now` becomes the baseline for the next frame's dt
+
+  update(dt);             // 1) advance player movement by dt seconds
+  updateSearchModel(dt);  // 2) turn that movement (+ flashlight/smoke) into evidence, then decay/diffuse belief
+  updateTroops(dt);       // 3) troops walk toward the highest-probability cell and sweep it on arrival
+  if (caughtTimer > 0) caughtTimer = Math.max(0, caughtTimer - dt); // 4) count down the "CAUGHT!" banner
+  draw();                 // 5) render the resulting state to the canvas
+
+  // Schedule the next iteration. This is what makes it a LOOP: rAF is not
+  // a fixed interval like setInterval — the browser calls us back right
+  // before its next repaint, which keeps animation smooth and pauses
+  // automatically when the tab isn't visible (saving battery/CPU).
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop); // kick off the very first frame
+canvas.focus();              // focus the canvas immediately so keys work without an extra click
+</script>
